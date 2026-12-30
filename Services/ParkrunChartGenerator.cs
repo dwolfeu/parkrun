@@ -112,4 +112,98 @@ public class ParkrunChartGenerator
             return null;
         }
     }
+
+    /// <summary>Runs averaged by the trend line in <see cref="GenerateFinishTimeChart"/>.</summary>
+    public const int TrendWindow = 10;
+    private const int MaxTrendGapDays = 180;
+
+    /// <summary>The trend line needs enough runs to say more than the dots already do.</summary>
+    public static bool ShowsTrendLine(int timedRuns) => timedRuns >= 2 * TrendWindow;
+
+    /// <summary>One dot per run over time, plus a rolling average once there are enough runs.</summary>
+    public static byte[]? GenerateFinishTimeChart(IEnumerable<RunnerRun> runs, int width = 1120, int height = 340)
+    {
+        var timed = runs.Where(r => r.Time != null).OrderBy(r => r.RunIndex).ToList();
+        if (timed.Count < 2) return null;
+
+        try
+        {
+            var plot = new Plot();
+            plot.FigureBackground.Color = Color.FromHex("#FFFFFF");
+            plot.DataBackground.Color = Color.FromHex("#FFFFFF");
+
+            double[] xs = timed.Select(r => r.Date.ToOADate()).ToArray();
+            double[] ys = timed.Select(r => r.Time!.Value.TotalMinutes).ToArray();
+
+            bool showTrend = ShowsTrendLine(timed.Count);
+            var dots = plot.Add.ScatterPoints(xs, ys);
+            dots.Color = Color.FromHex(showTrend ? "#9FA8DA" : "#283593");
+            dots.MarkerSize = timed.Count > 100 ? 7 : 11;
+
+            if (showTrend)
+            {
+                double[] trend = Enumerable.Range(TrendWindow - 1, ys.Length - TrendWindow + 1)
+                    .Select(i => ys.Skip(i - TrendWindow + 1).Take(TrendWindow).Average()).ToArray();
+                double[] trendXs = xs.Skip(TrendWindow - 1).ToArray();
+
+                // Break the line at long pauses (e.g. 2020-21) rather than implying runs in between.
+                for (int start = 0, i = 1; i <= trendXs.Length; i++)
+                {
+                    if (i < trendXs.Length && trendXs[i] - trendXs[i - 1] <= MaxTrendGapDays) continue;
+                    var line = plot.Add.Scatter(trendXs[start..i], trend[start..i]);
+                    line.Color = Color.FromHex("#00796B");
+                    line.LineWidth = 4;
+                    line.MarkerSize = 0;
+                    start = i;
+                }
+            }
+
+            // Gridlines at round times, about six at most.
+            double span = Math.Max(1, ys.Max() - ys.Min());
+            double step = new double[] { 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60 }.FirstOrDefault(s => span / s <= 6, 60);
+            double minY = Math.Floor((ys.Min() - step * 0.25) / step) * step;
+            double maxY = Math.Ceiling((ys.Max() + step * 0.25) / step) * step;
+            var ticks = Enumerable.Range(0, (int)Math.Round((maxY - minY) / step) + 1)
+                .Select(i => minY + i * step)
+                .Select(m => new Tick(m, $"{(int)m}:{(int)Math.Round((m - Math.Floor(m)) * 60):00}"))
+                .ToArray();
+
+            double days = xs[^1] - xs[0];
+            string dateFormat = days > 3 * 365 ? "yyyy" : days > 300 ? "MMM yyyy" : "d MMM";
+            plot.Axes.DateTimeTicksBottom().TickGenerator = new ScottPlot.TickGenerators.DateTimeAutomatic
+            {
+                LabelFormatter = d => d.ToString(dateFormat, System.Globalization.CultureInfo.InvariantCulture)
+            };
+
+            // Must come after DateTimeTicksBottom, which resets the limits.
+            double padX = Math.Max(3, days * 0.02);
+            plot.Axes.SetLimits(xs[0] - padX, xs[^1] + padX, minY, maxY);
+            // Invisible ticks keep the labels clear of the axis lines; the fixed padding makes
+            // room for them and for the topmost label.
+            foreach (var axis in new IAxis[] { plot.Axes.Bottom, plot.Axes.Left })
+            {
+                axis.MajorTickStyle.Length = 8;
+                axis.MajorTickStyle.Color = Colors.Transparent;
+                axis.MinorTickStyle.Length = 0;
+            }
+            plot.Layout.Fixed(new PixelPadding(70, 14, 40, 14));
+            plot.Axes.Left.TickGenerator = new ScottPlot.TickGenerators.NumericManual(ticks);
+
+            plot.Axes.Bottom.TickLabelStyle.FontSize = 16;
+            plot.Axes.Bottom.TickLabelStyle.ForeColor = Color.FromHex("#616161");
+            plot.Axes.Left.TickLabelStyle.FontSize = 16;
+            plot.Axes.Left.TickLabelStyle.ForeColor = Color.FromHex("#616161");
+            plot.Axes.Top.IsVisible = false;
+            plot.Axes.Right.IsVisible = false;
+            plot.Grid.MajorLineColor = Color.FromHex("#E8EAED");
+            plot.HideLegend();
+
+            return plot.GetImageBytes(width, height, ImageFormat.Png);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Warning] Failed to generate finish time chart: {ex.Message}");
+            return null;
+        }
+    }
 }

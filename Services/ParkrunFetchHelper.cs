@@ -125,6 +125,34 @@ public static class ParkrunFetchHelper
     }
 
     /// <summary>
+    /// Fetches a page that changes over time (e.g. a runner's profile): always tries the
+    /// network first and only falls back to the cached copy if that fails. Returns null when
+    /// neither is available. <paramref name="isExpectedPage"/> guards the cache against being
+    /// overwritten by an error page.
+    /// </summary>
+    public static async Task<string?> GetFreshHtmlAsync(
+        HttpClient client, string label, string url, string cachePath, Func<string, bool> isExpectedPage)
+    {
+        var (html, error) = await FetchEventHtmlAsync(client, url);
+        if (html != null && isExpectedPage(html))
+        {
+            await File.WriteAllTextAsync(cachePath, html);
+            Console.WriteLine($"[Fetched]  {label} — {url}");
+            return html;
+        }
+
+        error ??= "unexpected page content";
+        if (File.Exists(cachePath))
+        {
+            Console.WriteLine($"[Warning] {label} — {error}. Using the copy from {File.GetLastWriteTime(cachePath):yyyy-MM-dd HH:mm}.");
+            return await File.ReadAllTextAsync(cachePath);
+        }
+
+        Console.WriteLine($"[Blocked]  {label} — {error}.");
+        return null;
+    }
+
+    /// <summary>
     /// Prints a one-line summary of an event-fetching pass, including guidance to
     /// re-run when some events were blocked by the WAF.
     /// </summary>

@@ -11,15 +11,6 @@ namespace ParkrunScraper;
 
 class Program
 {
-    private static readonly string[] ValueFlags =
-        { "--club", "-c", "--date", "-d", "--output", "-o", "--delay", "-w", "--token-file", "--token", "--user-agent" };
-
-    private static int UsageError(string message)
-    {
-        Console.Error.WriteLine($"[Error] {message}");
-        return 2;
-    }
-
     static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -71,16 +62,26 @@ class Program
         var cliTokens = new List<(string Host, string Value)>();
         string? cliUserAgent = null;
 
+        // Runner mode (--user) replaces the club report, so it can't be combined with these.
+        string? userInput = null;
+        var clubOnlyArgs = new List<string>();
+
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i];
             if ((arg.Equals("--club", StringComparison.OrdinalIgnoreCase) || arg.Equals("-c", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
             {
                 clubInput = args[++i];
+                clubOnlyArgs.Add("--club");
+            }
+            else if ((arg.Equals("--user", StringComparison.OrdinalIgnoreCase) || arg.Equals("-u", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
+            {
+                userInput = args[++i];
             }
             else if ((arg.Equals("--date", StringComparison.OrdinalIgnoreCase) || arg.Equals("-d", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
             {
                 eventDate = args[++i];
+                clubOnlyArgs.Add("--date");
             }
             else if ((arg.Equals("--output", StringComparison.OrdinalIgnoreCase) || arg.Equals("-o", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
             {
@@ -124,6 +125,7 @@ class Program
             else if (!arg.StartsWith("-"))
             {
                 clubInput = arg;
+                clubOnlyArgs.Add($"'{arg}' (read as a club number)");
             }
             else if (ValueFlags.Contains(arg, StringComparer.OrdinalIgnoreCase))
             {
@@ -133,6 +135,22 @@ class Program
             {
                 // Don't guess: a mistyped flag would otherwise start a full scrape of the default club.
                 return UsageError($"Unknown option '{arg}'.");
+            }
+        }
+
+        string? runnerId = null;
+        if (userInput != null)
+        {
+            if (clubOnlyArgs.Count > 0)
+            {
+                return UsageError($"--user reports on one runner and can't be combined with {string.Join(" or ", clubOnlyArgs.Distinct())}.");
+            }
+            runnerId = ParkrunRunnerService.ParseRunnerId(userInput);
+            if (runnerId == null)
+            {
+                // 12661710 is the author's own parkrun ID, used as the example on purpose:
+                // any made-up number would belong to some other real runner.
+                return UsageError($"'{userInput}' is not a parkrun ID. Use e.g. --user 12661710, --user A12661710 or a profile URL.");
             }
         }
 
@@ -147,6 +165,92 @@ class Program
             Console.WriteLine($"[Info] WAF tokens pre-seeded for: {string.Join(", ", tokenStore.Hosts)}");
         }
 
+        if (runnerId != null)
+        {
+            return await RunRunnerReportAsync(httpClient, runnerId, customOutput, downloadFolder, outputPattern);
+        }
+
+        return await RunClubReportAsync(httpClient, clubInput, eventDate, defaultClubName, customOutput, downloadFolder, outputPattern, singleOutputFilename, singleFileFlag);
+    }
+
+    private static readonly string[] ValueFlags =
+        { "--club", "-c", "--user", "-u", "--date", "-d", "--output", "-o", "--delay", "-w", "--token-file", "--token", "--user-agent" };
+
+    private static int UsageError(string message)
+    {
+        Console.Error.WriteLine($"[Error] {message}");
+        return 2;
+    }
+
+    private static async Task<int> RunRunnerReportAsync(
+        HttpClient httpClient, string runnerId, string? customOutput, string downloadFolder, string outputPattern)
+    {
+        Console.WriteLine($"[Info] Request spacing: {ParkrunFetchHelper.RequestDelayMs / 1000.0:0.##}s (override with --delay <seconds>)");
+        try
+        {
+            var report = await new ParkrunRunnerService(httpClient).BuildReportAsync(runnerId);
+            if (report.Profile.Runs.Count == 0 && report.Profile.VolunteerCredits == 0)
+            {
+                Console.WriteLine("[Warning] This profile has no parkruns or volunteer credits. Nothing to report — skipping PDF generation.");
+                return 0;
+            }
+
+            PrintRunnerSummary(report);
+
+            // OverwriteSingleFile is deliberately ignored: that filename belongs to the club report.
+            string destinationPdf = !string.IsNullOrEmpty(customOutput)
+                ? customOutput
+                : Path.Combine(
+                    ParkrunScraperService.ResolvePath(downloadFolder),
+                    string.Format(outputPattern, $"A{runnerId}", DateTime.Now.ToString("yyyy-MM-dd")));
+            RunnerPdfGenerator.GeneratePdf(report, destinationPdf);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"\n[Error] Runner report failed: {ex.Message}");
+            Console.ResetColor();
+            return 1;
+        }
+    }
+
+    private static void PrintRunnerSummary(RunnerReport report)
+    {
+        var p = report.Profile;
+        void Line(string label, string value) => Console.WriteLine($"{label + ":",-32} {value}");
+
+        Console.WriteLine();
+        Line("Runs analysed", $"{report.AnalysedRuns:N0} of {p.Runs.Count:N0}{(report.IsComplete ? "" : "  <-- incomplete, figures below are too low")}");
+        Line("Different locations", $"{p.Runs.Select(r => r.EventName).Distinct().Count():N0}");
+        Line("Volunteer credits", p.HasVolunteerData ? $"{p.VolunteerCredits:N0}" : "unavailable");
+        Line("Unique people encountered", $"{report.UniquePeople:N0} ({report.UniqueFinishers:N0} finishers, {report.UniqueVolunteers:N0} volunteers, {report.UniqueBoth:N0} seen as both)");
+        Line("Finishes by other people", $"{report.OtherFinishes:N0} (of which {report.UnknownFinishes:N0} unknown)");
+
+        if (report.FamiliarFaces.Count > 0)
+        {
+            Console.WriteLine("\nFamiliar Faces (most shared runs):");
+            Console.WriteLine(new string('-', 95));
+            foreach (var f in report.FamiliarFaces)
+            {
+                Console.WriteLine($"{f.Name,-34} | {f.SharedRuns,4} runs together | last {f.LastSeen:yyyy-MM-dd}");
+            }
+            Console.WriteLine(new string('-', 95));
+        }
+        Console.WriteLine();
+    }
+
+    private static async Task<int> RunClubReportAsync(
+        HttpClient httpClient,
+        string clubInput,
+        string? eventDate,
+        string defaultClubName,
+        string? customOutput,
+        string downloadFolder,
+        string outputPattern,
+        string singleOutputFilename,
+        bool singleFileFlag)
+    {
         if (string.IsNullOrEmpty(eventDate))
         {
             DateTime now = DateTime.UtcNow.Date;

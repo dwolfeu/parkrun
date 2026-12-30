@@ -28,6 +28,7 @@ A C# .NET console application that scrapes and extracts **Parkrun Consolidated C
   - Per-event results pages sit behind AWS WAF, which serves a CAPTCHA challenge (returned as HTTP `405`) when it detects a burst of automated requests. The scraper spaces requests out (configurable, default **5s**) and retries with backoff to stay under that threshold.
   - Every successfully fetched page is cached under `data/events_<date>/`, so interrupted or partially-blocked runs are **resumable**: re-running the same command re-reads cached events instantly and only re-fetches the ones still missing.
   - **CAPTCHA delegation (token):** when the WAF does serve a CAPTCHA, you can solve it once in a browser and hand the scraper the resulting `aws-waf-token` cookie — see [Getting past the CAPTCHA](#getting-past-the-captcha-aws-waf-tokens) below. Tokens are optional; the polite-backoff + cache behavior still runs without them.
+- **Single-Runner Report** (`--user`): a separate PDF for one parkrunner, covering their own record and the people they've run with — see [Runner report](#runner-report).
 - **Fast & Modern**: Built on .NET 10, `HtmlAgilityPack`, `QuestPDF`, and `ScottPlot`.
 
 ---
@@ -50,6 +51,7 @@ All flags are optional:
 | --- | --- | --- | --- |
 | `--club` | `-c` | Club numerical ID or full consolidated-club URL | `DefaultClubNum` from config (`50750`) |
 | `--date` | `-d` | Event date (`YYYY-MM-DD`) | Most recent Saturday |
+| `--user` | `-u` | Report on one runner instead of a club: parkrun ID (`12661710` or `A12661710`) or profile URL <!-- 12661710 is the author's own parkrun ID -->. Can't be combined with `--club` or `--date` | — |
 | `--delay` | `-w` | Spacing between per-event requests, in seconds (accepts decimals) — raise it if you hit `405` CAPTCHA blocks | `5` |
 | `--output` | `-o` | Explicit output PDF path | `~/Downloads/parkrun_<club>_<date>.pdf` |
 | `--token-file` | | Path to the JSON file of pre-seeded WAF tokens | `data/waf-tokens.json` |
@@ -63,6 +65,29 @@ See [Getting past the CAPTCHA](#getting-past-the-captcha-aws-waf-tokens) for how
 > **Note:** The PDF filename is deterministic for a given club and date, so re-running **overwrites** the previous PDF. Pass `--output` (or move the file first) to keep an earlier copy. The underlying HTML cache in `data/events_<date>/` is never overwritten, so re-runs only fetch events still missing. Run counts and volunteer credits come from that date's cached pages, so re-running an old report shows the totals from when those pages were downloaded, not today's.
 
 Unknown flags, and flags missing their value, stop the run with an error (exit code `2`).
+
+---
+
+## Runner report
+
+```bash
+# 12661710 is the author's own parkrun ID; replace it with the runner you want
+dotnet run --project ParkrunScraper.csproj -- --user 12661710 --delay 5
+```
+
+This reads the runner's two profile pages (`/parkrunner/<id>/` and `/parkrunner/<id>/all/`) and then the results page of every event they ran. The PDF is saved as `~/Downloads/parkrun_A<id>_<today>.pdf` and contains:
+
+- **Their record:** totals, finish-time chart, annual and per-location tables, milestones, volunteer roles, and any freedom parkruns or (not)parkruns.
+- **The people at those runs:** unique finishers and volunteers, familiar faces, close finishes, and most-seen volunteers.
+- **Run history:** every run, with placing, gap to the median time, gender position, and the age category on the day with the place in it.
+
+Things to know:
+
+- **First runs can be slow.** Each run needs one event page, so 500 runs take at least 42 minutes at a 5s delay. You can stop and re-run at any time; downloaded pages are kept.
+- **The cache is shared with the club report** (`data/events_<date>/`). Profile pages are always fetched fresh, with the last copy (`data/runner_<id>*.html`) as a fallback.
+- **If parkrun starts blocking**, the scraper gives up on that host after 5 failures in a row and marks the report as incomplete. Re-run later, or [supply a token](#getting-past-the-captcha-aws-waf-tokens).
+- **Counts of people** leave out the runner. Unique counts also leave out unknown finishers, who all share one placeholder ID.
+- **Volunteering without running** only shows up in the role totals. Profiles don't say when or where credits were earned, so those events can't be included.
 
 ---
 
