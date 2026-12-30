@@ -62,6 +62,8 @@ See [Getting past the CAPTCHA](#getting-past-the-captcha-aws-waf-tokens) for how
 
 > **Note:** The PDF filename is deterministic for a given club and date, so re-running **overwrites** the previous PDF. Pass `--output` (or move the file first) to keep an earlier copy. The underlying HTML cache in `data/events_<date>/` is never overwritten, so re-runs only fetch events still missing. Run counts and volunteer credits come from that date's cached pages, so re-running an old report shows the totals from when those pages were downloaded, not today's.
 
+Unknown flags, and flags missing their value, stop the run with an error (exit code `2`).
+
 ---
 
 ## Configuration (`appsettings.json`)

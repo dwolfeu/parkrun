@@ -11,6 +11,15 @@ namespace ParkrunScraper;
 
 class Program
 {
+    private static readonly string[] ValueFlags =
+        { "--club", "-c", "--date", "-d", "--output", "-o", "--delay", "-w", "--token-file", "--token", "--user-agent" };
+
+    private static int UsageError(string message)
+    {
+        Console.Error.WriteLine($"[Error] {message}");
+        return 2;
+    }
+
     static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -115,6 +124,15 @@ class Program
             else if (!arg.StartsWith("-"))
             {
                 clubInput = arg;
+            }
+            else if (ValueFlags.Contains(arg, StringComparer.OrdinalIgnoreCase))
+            {
+                return UsageError($"{arg} needs a value.");
+            }
+            else
+            {
+                // Don't guess: a mistyped flag would otherwise start a full scrape of the default club.
+                return UsageError($"Unknown option '{arg}'.");
             }
         }
 
