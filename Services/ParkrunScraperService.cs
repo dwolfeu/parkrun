@@ -63,6 +63,13 @@ public class ParkrunScraperService
         return url;
     }
 
+    /// <summary>The club part of the <c>data/cache_&lt;club&gt;_&lt;date&gt;.html</c> file names.</summary>
+    public static string GetCacheClubId(string clubNumOrUrl)
+    {
+        var match = Regex.Match(clubNumOrUrl, @"\d+");
+        return match.Success ? match.Value : "club";
+    }
+
     public async Task<(ConsolidatedReportMetadata Metadata, List<ParkrunRecord> Records)> ScrapeConsolidatedClubAsync(string clubNumOrUrl, string? eventDate = null)
     {
         string html = "";
@@ -76,8 +83,7 @@ public class ParkrunScraperService
         }
         else
         {
-            var match = Regex.Match(clubNumOrUrl, @"\d+");
-            string clubNum = match.Success ? match.Value : "club";
+            string clubNum = GetCacheClubId(clubNumOrUrl);
             string cacheFileName = $"cache_{clubNum}_{eventDate ?? "latest"}.html";
             string cachePath = Path.Combine(dataDir, cacheFileName);
 

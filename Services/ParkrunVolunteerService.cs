@@ -52,13 +52,15 @@ public class ParkrunVolunteerService
 
     public async Task<List<ParkrunVolunteerProfile>> GetWeeklyEventVolunteersAsync(
         Dictionary<string, string> eventResultUrls,
-        string targetClubName,
+        ClubMembership membership,
         string eventDate,
         bool forceRefresh = false,
         IProgress<string>? progress = null)
     {
         var store = LoadStore();
-        var weeklyVolunteers = new Dictionary<string, (string Name, string EventName, string RolesThisWeek, int EventCredits)>();
+        // Everyone on the rosters; reduced to club members once it's known who also ran.
+        var weeklyVolunteers = new Dictionary<string, (string Name, string Club, string EventName, string RolesThisWeek, int EventCredits)>();
+        var finisherIds = new HashSet<string>();
 
         string cacheBaseDir = Path.Combine(Directory.GetCurrentDirectory(), "data", $"events_{eventDate}");
         if (!Directory.Exists(cacheBaseDir))
@@ -83,44 +85,17 @@ public class ParkrunVolunteerService
 
             if (string.IsNullOrEmpty(eventHtml)) continue;
 
-            // Parse <tr class="Volunteers-table-row">
-            var rowMatches = Regex.Matches(eventHtml, @"<tr class=[\x27\x22]Volunteers-table-row[\x27\x22](.*?)</tr>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-            foreach (Match row in rowMatches)
+            // Only the IDs are needed, so note each one and skip parsing the rest of the row.
+            ParkrunEventParser.ParseFinishers(eventHtml, id => { finisherIds.Add(id); return false; });
+
+            foreach (var v in ParkrunEventParser.ParseVolunteers(eventHtml))
             {
-                string rContent = row.Groups[1].Value;
-                var clubMatch = Regex.Match(rContent, @"data-club=[\x27\x22]([^\x27\x22]*)[\x27\x22]", RegexOptions.IgnoreCase);
-                // data-club comes straight from raw HTML, so it is still entity-encoded
-                // (e.g. "Flag &amp; Pole Runners"). Decode it before comparing against the
-                // already-decoded club name, otherwise names containing &, ', etc. never match.
-                string club = clubMatch.Success ? System.Net.WebUtility.HtmlDecode(clubMatch.Groups[1].Value).Trim() : "";
-
-                bool isClubMember = false;
-                if (!string.IsNullOrEmpty(club))
-                {
-                    if (club.Contains(targetClubName, StringComparison.OrdinalIgnoreCase) ||
-                        (targetClubName.Contains("Swifts", StringComparison.OrdinalIgnoreCase) && club.Contains("Swifts", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        isClubMember = true;
-                    }
-                }
-
-                if (!isClubMember) continue;
-
-                var nameMatch = Regex.Match(rContent, @"data-name=[\x27\x22]([^\x27\x22]*)[\x27\x22]", RegexOptions.IgnoreCase);
-                var roleMatch = Regex.Match(rContent, @"data-role=[\x27\x22]([^\x27\x22]*)[\x27\x22]", RegexOptions.IgnoreCase);
-                var credMatch = Regex.Match(rContent, @"data-volunteercredits=[\x27\x22]([^\x27\x22]*)[\x27\x22]", RegexOptions.IgnoreCase);
-                var idMatch = Regex.Match(rContent, @"parkrunner/(\d+)", RegexOptions.IgnoreCase);
-
-                string pName = nameMatch.Success ? nameMatch.Groups[1].Value.Trim() : "";
-                string pId = idMatch.Success ? idMatch.Groups[1].Value.Trim() : "";
-                string pRoleRaw = roleMatch.Success ? roleMatch.Groups[1].Value.Trim() : "";
-                int pCredits = credMatch.Success && int.TryParse(credMatch.Groups[1].Value, out int cVal) ? cVal : 0;
-
+                string pName = v.Name;
+                string pId = v.Id;
+                int pCredits = v.Credits;
                 if (string.IsNullOrEmpty(pId)) continue;
 
-                // Clean role string: split by comma, trim, filter empty, join with ", "
-                string cleanRole = string.Join(", ", pRoleRaw.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()));
-                if (string.IsNullOrEmpty(cleanRole)) cleanRole = "Volunteer";
+                string cleanRole = v.Roles.Count > 0 ? string.Join(", ", v.Roles) : "Volunteer";
 
                 if (weeklyVolunteers.TryGetValue(pId, out var existing))
                 {
@@ -129,11 +104,11 @@ public class ParkrunVolunteerService
                     {
                         combinedRole = $"{combinedRole}, {cleanRole}";
                     }
-                    weeklyVolunteers[pId] = (existing.Name, existing.EventName, combinedRole, Math.Max(existing.EventCredits, pCredits));
+                    weeklyVolunteers[pId] = (existing.Name, existing.Club, existing.EventName, combinedRole, Math.Max(existing.EventCredits, pCredits));
                 }
                 else
                 {
-                    weeklyVolunteers[pId] = (pName, eventName, cleanRole, pCredits);
+                    weeklyVolunteers[pId] = (pName, v.Club, eventName, cleanRole, pCredits);
                 }
             }
         }
@@ -145,15 +120,25 @@ public class ParkrunVolunteerService
         foreach (var kvp in weeklyVolunteers)
         {
             string pId = kvp.Key;
-            var (pName, eventName, rolesThisWeek, eventCredits) = kvp.Value;
+            var (pName, club, eventName, rolesThisWeek, eventCredits) = kvp.Value;
+            if (!membership.WasMember(pId, finisherIds.Contains(pId), club)) continue;
+
+            // The report needs the profile page only for the V10 badge, which is for juniors and
+            // so can't be derived from the credits. Everything else is on the event page.
+            bool needsProfilePage = eventCredits is >= 10 and < 25;
 
             ParkrunVolunteerProfile profile;
             if (!forceRefresh &&
                 store.Profiles.TryGetValue(pId, out var cached) &&
-                (!string.IsNullOrEmpty(cached.TopRolesSummary) && cached.TopRolesSummary != "-"))
+                (!needsProfilePage || (!string.IsNullOrEmpty(cached.TopRolesSummary) && cached.TopRolesSummary != "-")))
             {
                 profile = cached;
                 profile.ParkrunnerName = pName;
+            }
+            else if (!forceRefresh && !needsProfilePage)
+            {
+                profile = new ParkrunVolunteerProfile { ParkrunnerId = pId, ParkrunnerName = pName };
+                store.Profiles[pId] = profile;
             }
             else
             {
@@ -177,7 +162,7 @@ public class ParkrunVolunteerService
             profile.RoleThisWeek = rolesThisWeek;
             profile.VolunteeredThisWeek = true;
 
-            resultProfiles.Add(profile);
+            resultProfiles.Add(AsOfEvent(profile, eventCredits));
         }
 
         // 3. Record snapshot & week-over-week deltas
@@ -219,6 +204,43 @@ public class ParkrunVolunteerService
             .ThenBy(p => p.ParkrunnerName)
             .ToList();
     }
+
+    /// <summary>
+    /// The profile as it should appear in the report for one event. The store only keeps each
+    /// person's latest credits, which are too high for a past date, so the report uses the
+    /// credits printed on that event's own (cached) page.
+    /// </summary>
+    private static ParkrunVolunteerProfile AsOfEvent(ParkrunVolunteerProfile latest, int eventCredits)
+    {
+        int credits = eventCredits > 0 ? eventCredits : latest.TotalCredits;
+        string milestone = GetHighestMilestoneFromCredits(credits);
+        // V10 is for juniors only, so it can't be derived from the number of credits.
+        if (milestone == "-" && credits >= 10 && (latest.HighestMilestone == "V10" || latest.Milestones.Contains("V10")))
+        {
+            milestone = "V10";
+        }
+
+        return new ParkrunVolunteerProfile
+        {
+            ParkrunnerId = latest.ParkrunnerId,
+            ParkrunnerName = latest.ParkrunnerName,
+            TotalCredits = credits,
+            HighestMilestone = milestone,
+            Milestones = latest.Milestones,
+            Roles = latest.Roles,
+            TopRolesSummary = latest.TopRolesSummary,
+            EventName = latest.EventName,
+            RoleThisWeek = latest.RoleThisWeek,
+            VolunteeredThisWeek = true,
+            LastFetched = latest.LastFetched
+        };
+    }
+
+    /// <summary>Whether a club name from an event page refers to the report's club.</summary>
+    public static bool IsClubMember(string club, string targetClubName) =>
+        club.Length > 0 &&
+        (club.Contains(targetClubName, StringComparison.OrdinalIgnoreCase) ||
+         (targetClubName.Contains("Swifts", StringComparison.OrdinalIgnoreCase) && club.Contains("Swifts", StringComparison.OrdinalIgnoreCase)));
 
     public async Task<List<ParkrunVolunteerProfile>> GetVolunteerProfilesAsync(
         IEnumerable<ParkrunRecord> records,

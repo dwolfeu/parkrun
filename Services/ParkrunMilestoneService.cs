@@ -62,7 +62,7 @@ public class ParkrunMilestoneService
         }
 
         // 1. Gather all event result HTMLs and extract runner row attributes
-        var runnerEventMap = new Dictionary<string, (int Runs, int Vols, string AgeGroup, string Achievement, bool IsPb, bool IsFirstTimer)>();
+        var runnerEventMap = new Dictionary<string, (int Runs, int Vols, string AgeGroup, string Achievement, bool IsPb, bool IsFirstTimer, char Gender)>();
 
         int total = meta.EventResultUrls.Count;
         int index = 0, fetchedCount = 0, cachedCount = 0, blockedCount = 0;
@@ -80,32 +80,12 @@ public class ParkrunMilestoneService
 
             if (string.IsNullOrEmpty(eventHtml)) continue;
 
-            // Parse Results-table-row
-            var rowMatches = Regex.Matches(eventHtml, @"<tr class=[\x27\x22]Results-table-row[\x27\x22](.*?)</tr>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-            foreach (Match row in rowMatches)
+            foreach (var f in ParkrunEventParser.ParseFinishers(eventHtml))
             {
-                string rContent = row.Groups[1].Value;
-                var idMatch = Regex.Match(rContent, @"parkrunner/(\d+)", RegexOptions.IgnoreCase);
-                if (!idMatch.Success) continue;
-                string pId = idMatch.Groups[1].Value.Trim();
+                if (string.IsNullOrEmpty(f.Id)) continue;
 
-                var runsMatch = Regex.Match(rContent, @"data-runs=[\x27\x22](\d+)[\x27\x22]", RegexOptions.IgnoreCase);
-                var volsMatch = Regex.Match(rContent, @"data-vols=[\x27\x22](\d+)[\x27\x22]", RegexOptions.IgnoreCase);
-                var ageMatch = Regex.Match(rContent, @"data-agegroup=[\x27\x22]([^\x27\x22]*)[\x27\x22]", RegexOptions.IgnoreCase);
-                var achMatch = Regex.Match(rContent, @"data-achievement=[\x27\x22]([^\x27\x22]*)[\x27\x22]", RegexOptions.IgnoreCase);
-
-                int runs = runsMatch.Success && int.TryParse(runsMatch.Groups[1].Value, out int rVal) ? rVal : 0;
-                int vols = volsMatch.Success && int.TryParse(volsMatch.Groups[1].Value, out int vVal) ? vVal : 0;
-                string ageGroup = ageMatch.Success ? ageMatch.Groups[1].Value.Trim() : "";
-                string achievement = achMatch.Success ? achMatch.Groups[1].Value.Trim() : "";
-
-                bool isPb = achievement.Contains("PB", StringComparison.OrdinalIgnoreCase) ||
-                            rContent.Contains("Results-table-td--pb", StringComparison.OrdinalIgnoreCase) ||
-                            runs == 1;
-
-                bool isFirstTimer = achievement.Contains("First Timer", StringComparison.OrdinalIgnoreCase);
-
-                runnerEventMap[pId] = (runs, vols, ageGroup, achievement, isPb, isFirstTimer);
+                bool isPb = f.IsPb || f.Achievement.Contains("PB", StringComparison.OrdinalIgnoreCase) || f.Runs == 1;
+                runnerEventMap[f.Id] = (f.Runs, f.Vols, f.AgeGroup, f.Achievement, isPb, f.IsFirstTimer, f.Gender);
             }
         }
 
@@ -132,6 +112,7 @@ public class ParkrunMilestoneService
                 record.TotalRuns = stats.Runs;
                 record.TotalVols = stats.Vols;
                 record.AgeGroup = stats.AgeGroup;
+                record.Gender = stats.Gender;
                 record.Achievement = stats.Achievement;
                 record.IsPb = stats.IsPb;
                 record.IsFirstTimer = stats.IsFirstTimer;
@@ -168,37 +149,64 @@ public class ParkrunMilestoneService
             }
         }
 
-        // 3. Track volunteer milestones (if any volunteer reached 25, 50, 100, 200, 250, 500 this week)
+        // 3. Track volunteer milestones
         if (volunteerProfiles != null)
         {
+            var volunteerIds = volunteerProfiles.Select(v => v.ParkrunnerId).ToHashSet();
+            // Members who only ran may have earned credits since they were last seen, at events this
+            // tool doesn't look at (it only reads events where a member finished).
+            var ranOnly = records
+                .Where(r => !string.IsNullOrEmpty(r.ParkrunnerId) && !volunteerIds.Contains(r.ParkrunnerId))
+                .DistinctBy(r => r.ParkrunnerId)
+                .ToList();
+
+            var previousCredits = GetPreviousVolunteerCredits(
+                volunteerProfiles.Select(v => (v.ParkrunnerId, v.TotalCredits)).Concat(ranOnly.Select(r => (r.ParkrunnerId, r.TotalVols))),
+                eventDate);
+            var celebratedBefore = GetVolunteerTiersCelebratedBefore(eventDate);
+
+            void Celebrate(string id, string name, int tier, string eventName, string detail)
+            {
+                if (celebratedBefore.Contains((id, tier))) return;
+                if (EvaluateVolunteerMilestone(tier) is not { } vInfo) return;
+
+                milestones.Add(new ParkrunMilestone
+                {
+                    ParkrunnerName = name,
+                    ParkrunnerId = id,
+                    EventName = eventName,
+                    MilestoneType = "Volunteer",
+                    MilestoneCount = tier,
+                    MilestoneTitle = vInfo.Title,
+                    MilestoneClub = vInfo.Club,
+                    BadgeBgColor = vInfo.BgColor,
+                    BadgeTextColor = vInfo.TextColor,
+                    FinishTime = "",
+                    Achievement = detail,
+                    ProfileUrl = $"https://www.parkrun.org.uk/parkrunner/{id}/",
+                    EventDate = eventDate
+                });
+            }
+
             foreach (var vp in volunteerProfiles)
             {
-                if (vp.DeltaCredits > 0 && IsVolunteerMilestone(vp.TotalCredits))
+                // Someone who volunteered this week and is exactly on a milestone has just reached
+                // it, even if an earlier page says the same: pages show the credits as of their
+                // download, which can be after the following event.
+                int tier = HighestTier(vp.TotalCredits);
+                bool passed = previousCredits.TryGetValue(vp.ParkrunnerId, out var previous) && previous.Credits < tier;
+                if (tier > 0 && (vp.TotalCredits == tier || passed))
                 {
-                    var vInfo = EvaluateVolunteerMilestone(vp.TotalCredits);
-                    if (vInfo != null)
-                    {
-                        // Check if not already added
-                        if (!milestones.Any(m => m.ParkrunnerId == vp.ParkrunnerId && m.MilestoneType == "Volunteer"))
-                        {
-                            milestones.Add(new ParkrunMilestone
-                            {
-                                ParkrunnerName = vp.ParkrunnerName,
-                                ParkrunnerId = vp.ParkrunnerId,
-                                EventName = vp.EventName,
-                                MilestoneType = "Volunteer",
-                                MilestoneCount = vp.TotalCredits,
-                                MilestoneTitle = vInfo.Value.Title,
-                                MilestoneClub = vInfo.Value.Club,
-                                BadgeBgColor = vInfo.Value.BgColor,
-                                BadgeTextColor = vInfo.Value.TextColor,
-                                FinishTime = "",
-                                Achievement = vp.RoleThisWeek,
-                                ProfileUrl = $"https://www.parkrun.org.uk/parkrunner/{vp.ParkrunnerId}/",
-                                EventDate = eventDate
-                            });
-                        }
-                    }
+                    Celebrate(vp.ParkrunnerId, vp.ParkrunnerName, tier, vp.EventName, vp.RoleThisWeek);
+                }
+            }
+
+            foreach (var r in ranOnly)
+            {
+                int tier = HighestTier(r.TotalVols);
+                if (tier > 0 && previousCredits.TryGetValue(r.ParkrunnerId, out var previous) && previous.Credits < tier)
+                {
+                    Celebrate(r.ParkrunnerId, r.Parkrunner, tier, "", $"Reached since {previous.Date}");
                 }
             }
         }
@@ -213,6 +221,48 @@ public class ParkrunMilestoneService
         SaveToMilestonesStore(milestones);
 
         return milestones;
+    }
+
+    /// <summary>The highest milestone at or below this number of credits; 0 if there is none.</summary>
+    private static int HighestTier(int credits) => OfficialAdultMilestoneTiers.LastOrDefault(t => t <= credits);
+
+    /// <summary>
+    /// Each person's credits, and their date, from the most recent cached event pages before
+    /// <paramref name="eventDate"/> that list them, whether they ran or volunteered there.
+    /// </summary>
+    private static Dictionary<string, (int Credits, string Date)> GetPreviousVolunteerCredits(
+        IEnumerable<(string Id, int Credits)> people, string eventDate)
+    {
+        var result = new Dictionary<string, (int Credits, string Date)>();
+        // Below the first milestone, the previous credits make no difference.
+        var missing = people.Where(p => HighestTier(p.Credits) > 0).Select(p => p.Id).ToHashSet();
+
+        string dataDir = Path.Combine(Directory.GetCurrentDirectory(), "data");
+        var earlierDirs = Directory.GetDirectories(dataDir, "events_*")
+            .Select(path => (Path: path, Date: Path.GetFileName(path)["events_".Length..]))
+            .Where(d => string.CompareOrdinal(d.Date, eventDate) < 0)
+            .OrderByDescending(d => d.Date, StringComparer.Ordinal);
+
+        foreach (var (dir, date) in earlierDirs)
+        {
+            if (missing.Count == 0) break;
+
+            foreach (string file in Directory.GetFiles(dir, "*.html"))
+            {
+                string html = File.ReadAllText(file);
+                var seen = ParkrunEventParser.ParseFinishers(html, missing.Contains).Select(f => (f.Id, Credits: f.Vols))
+                    .Concat(ParkrunEventParser.ParseVolunteers(html).Where(v => missing.Contains(v.Id)).Select(v => (v.Id, v.Credits)));
+                foreach (var (id, credits) in seen)
+                {
+                    if (credits == 0) continue; // Not stated on the page
+                    result[id] = (Math.Max(result.GetValueOrDefault(id).Credits, credits), date);
+                }
+            }
+
+            missing.ExceptWith(result.Keys);
+        }
+
+        return result;
     }
 
     public static readonly int[] OfficialAdultMilestoneTiers = { 25, 50, 100, 200, 250, 300, 400, 500, 600, 700, 800, 900, 1000 };
@@ -280,8 +330,14 @@ public class ParkrunMilestoneService
         };
     }
 
+    /// <summary>
+    /// Club members close to their next milestone. All counts come from pages cached for dates
+    /// up to <paramref name="eventDate"/>, so re-running an old report doesn't show later totals.
+    /// </summary>
     public List<UpcomingMilestone> GetUpcomingMilestones(
         List<ParkrunRecord> currentRecords,
+        string clubNum,
+        string clubName,
         string eventDate,
         int maxRemaining = 5)
     {
@@ -290,19 +346,15 @@ public class ParkrunMilestoneService
 
         if (Directory.Exists(dataDir))
         {
-            var clubCaches = Directory.GetFiles(dataDir, "cache_21925_*.html")
-                .OrderBy(f => f)
-                .ToList();
+            var clubCaches = ClubMembership.CachedClubReports(clubNum, eventDate);
 
-            foreach (var cpath in clubCaches)
+            // Collect all members first, so that runs from before someone's first appearance in
+            // the club report count too.
+            foreach (var (cpath, edate) in clubCaches)
             {
-                var dateMatch = Regex.Match(Path.GetFileName(cpath), @"cache_21925_(\d{4}-\d{2}-\d{2})\.html");
-                if (!dateMatch.Success) continue;
-                string edate = dateMatch.Groups[1].Value;
-                if (string.Compare(edate, eventDate, StringComparison.Ordinal) > 0) continue;
-
                 string html = File.ReadAllText(cpath);
-                var linkMatches = Regex.Matches(html, @"parkrunner/(\d+)[^>]*>([^<]+)</a>", RegexOptions.IgnoreCase);
+                // Some names are in bold, i.e. wrapped in <strong>.
+                var linkMatches = Regex.Matches(html, @"parkrunner/(\d+)[^>]*>(?:\s*<strong>)?([^<]+)<", RegexOptions.IgnoreCase);
                 foreach (Match m in linkMatches)
                 {
                     string pid = m.Groups[1].Value.Trim();
@@ -316,64 +368,41 @@ public class ParkrunMilestoneService
                         memberStats[pid] = (name, cur.Runs, cur.Vols, cur.AgeGroup, edate);
                     }
                 }
+            }
 
+            foreach (var (_, edate) in clubCaches)
+            {
                 string evDir = Path.Combine(dataDir, $"events_{edate}");
                 if (Directory.Exists(evDir))
                 {
                     foreach (var efile in Directory.GetFiles(evDir, "*.html"))
                     {
                         string ehtml = File.ReadAllText(efile);
-                        var rowMatches = Regex.Matches(ehtml, @"<tr class=[\x27\x22]Results-table-row[\x27\x22](.*?)</tr>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-                        foreach (Match row in rowMatches)
+                        // Junior (2k) parkruns have their own run count, which must not be compared
+                        // with the 5k milestones. Volunteer credits are shared between the two.
+                        bool isJuniorEvent = Path.GetFileName(efile).Contains("-juniors_", StringComparison.OrdinalIgnoreCase);
+                        foreach (var f in ParkrunEventParser.ParseFinishers(ehtml, memberStats.ContainsKey))
                         {
-                            string rc = row.Groups[1].Value;
-                            var idm = Regex.Match(rc, @"parkrunner/(\d+)", RegexOptions.IgnoreCase);
-                            if (!idm.Success) continue;
-                            string pid = idm.Groups[1].Value.Trim();
-                            if (!memberStats.TryGetValue(pid, out var cur)) continue;
+                            var cur = memberStats[f.Id];
+                            int runs = isJuniorEvent ? cur.Runs : Math.Max(cur.Runs, f.Runs);
+                            memberStats[f.Id] = (cur.Name, runs, Math.Max(cur.Vols, f.Vols), f.AgeGroup, Later(cur.LastSeen, edate));
+                        }
 
-                            var rm = Regex.Match(rc, @"data-runs=[\x27\x22](\d+)[\x27\x22]", RegexOptions.IgnoreCase);
-                            var vm = Regex.Match(rc, @"data-vols=[\x27\x22](\d+)[\x27\x22]", RegexOptions.IgnoreCase);
-                            var am = Regex.Match(rc, @"data-agegroup=[\x27\x22]([^\x27\x22]*)[\x27\x22]", RegexOptions.IgnoreCase);
-
-                            int runs = rm.Success && int.TryParse(rm.Groups[1].Value, out int rVal) ? rVal : 0;
-                            int vols = vm.Success && int.TryParse(vm.Groups[1].Value, out int vVal) ? vVal : 0;
-                            string age = am.Success ? am.Groups[1].Value.Trim() : cur.AgeGroup;
-
-                            if (runs >= cur.Runs)
+                        // Members who only volunteered aren't in the club report, just on the roster.
+                        foreach (var v in ParkrunEventParser.ParseVolunteers(ehtml))
+                        {
+                            if (v.Id.Length == 0) continue;
+                            if (memberStats.TryGetValue(v.Id, out var cur))
                             {
-                                memberStats[pid] = (cur.Name, runs, Math.Max(cur.Vols, vols), age, edate);
+                                memberStats[v.Id] = (cur.Name, cur.Runs, Math.Max(cur.Vols, v.Credits), cur.AgeGroup, Later(cur.LastSeen, edate));
+                            }
+                            else if (ParkrunVolunteerService.IsClubMember(v.Club, clubName))
+                            {
+                                memberStats[v.Id] = (v.Name, 0, v.Credits, "", edate);
                             }
                         }
                     }
                 }
-            }
-
-            // Also incorporate volunteer store credits
-            string volPath = Path.Combine(dataDir, "volunteers.json");
-            if (File.Exists(volPath))
-            {
-                try
-                {
-                    var vStore = JsonSerializer.Deserialize<VolunteerStore>(File.ReadAllText(volPath));
-                    if (vStore?.Profiles != null)
-                    {
-                        foreach (var kvp in vStore.Profiles)
-                        {
-                            string pid = kvp.Key;
-                            var vp = kvp.Value;
-                            if (memberStats.TryGetValue(pid, out var cur))
-                            {
-                                memberStats[pid] = (cur.Name, cur.Runs, Math.Max(cur.Vols, vp.TotalCredits), cur.AgeGroup, cur.LastSeen);
-                            }
-                            else if (!string.IsNullOrEmpty(vp.ParkrunnerName))
-                            {
-                                memberStats[pid] = (vp.ParkrunnerName, 0, vp.TotalCredits, "", eventDate);
-                            }
-                        }
-                    }
-                }
-                catch { }
             }
         }
 
@@ -381,11 +410,12 @@ public class ParkrunMilestoneService
         foreach (var r in currentRecords)
         {
             if (string.IsNullOrEmpty(r.ParkrunnerId)) continue;
+            int totalRuns = Regex.IsMatch(r.EventName, @"\bjuniors?\b", RegexOptions.IgnoreCase) ? 0 : r.TotalRuns;
             if (memberStats.TryGetValue(r.ParkrunnerId, out var cur))
             {
                 memberStats[r.ParkrunnerId] = (
                     r.Parkrunner,
-                    Math.Max(cur.Runs, r.TotalRuns),
+                    Math.Max(cur.Runs, totalRuns),
                     Math.Max(cur.Vols, r.TotalVols),
                     !string.IsNullOrEmpty(r.AgeGroup) ? r.AgeGroup : cur.AgeGroup,
                     eventDate
@@ -393,7 +423,7 @@ public class ParkrunMilestoneService
             }
             else
             {
-                memberStats[r.ParkrunnerId] = (r.Parkrunner, r.TotalRuns, r.TotalVols, r.AgeGroup, eventDate);
+                memberStats[r.ParkrunnerId] = (r.Parkrunner, totalRuns, r.TotalVols, r.AgeGroup, eventDate);
             }
         }
 
@@ -484,18 +514,43 @@ public class ParkrunMilestoneService
             .ToList();
     }
 
+    private static string Later(string dateA, string dateB) => string.CompareOrdinal(dateA, dateB) > 0 ? dateA : dateB;
+
+    /// <summary>
+    /// Volunteer milestones already shown in a report for an earlier date. Re-running the same
+    /// date is not affected, so it shows the same milestones again.
+    /// </summary>
+    private HashSet<(string ParkrunnerId, int Tier)> GetVolunteerTiersCelebratedBefore(string eventDate)
+    {
+        try
+        {
+            return LoadMilestonesStore()
+                .Where(m => m.MilestoneType == "Volunteer" && string.CompareOrdinal(m.EventDate, eventDate) < 0)
+                .Select(m => (m.ParkrunnerId, m.MilestoneCount))
+                .ToHashSet();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Warning] Failed to read earlier milestones from store: {ex.Message}");
+            return new HashSet<(string, int)>();
+        }
+    }
+
+    private List<ParkrunMilestone> LoadMilestonesStore()
+    {
+        if (!File.Exists(_milestonesStorePath)) return new List<ParkrunMilestone>();
+
+        string json = File.ReadAllText(_milestonesStorePath);
+        return JsonSerializer.Deserialize<List<ParkrunMilestone>>(json) ?? new List<ParkrunMilestone>();
+    }
+
     private void SaveToMilestonesStore(List<ParkrunMilestone> newMilestones)
     {
         if (newMilestones == null || newMilestones.Count == 0) return;
 
         try
         {
-            var existing = new List<ParkrunMilestone>();
-            if (File.Exists(_milestonesStorePath))
-            {
-                string json = File.ReadAllText(_milestonesStorePath);
-                existing = JsonSerializer.Deserialize<List<ParkrunMilestone>>(json) ?? new List<ParkrunMilestone>();
-            }
+            var existing = LoadMilestonesStore();
 
             bool addedAny = false;
             foreach (var m in newMilestones)

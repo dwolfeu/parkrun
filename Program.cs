@@ -197,7 +197,7 @@ class Program
             var volunteerService = new ParkrunVolunteerService(httpClient);
             var volunteerProfiles = await volunteerService.GetWeeklyEventVolunteersAsync(
                 meta.EventResultUrls,
-                effectiveClubName,
+                new ClubMembership(ParkrunScraperService.GetCacheClubId(clubInput), effectiveClubName, effectiveDate, records),
                 effectiveDate);
 
             int totalVolCredits = volunteerProfiles.Sum(v => v.TotalCredits);
@@ -217,13 +217,13 @@ class Program
 
             Console.WriteLine($"Milestones Achieved This Week:   {milestones.Count} members reached a milestone\n");
 
-            // Gender split (derived from age-group codes, now that records are enriched).
-            int femaleRunners = records.Count(r => ParkrunPdfGenerator.ClassifyGender(r.AgeGroup) == 'F');
-            int maleRunners = records.Count(r => ParkrunPdfGenerator.ClassifyGender(r.AgeGroup) == 'M');
+            // Gender split (available now that records are enriched from the event pages).
+            int femaleRunners = records.Count(r => r.Gender == 'F');
+            int maleRunners = records.Count(r => r.Gender == 'M');
             int unclassifiedRunners = totalRunners - femaleRunners - maleRunners;
             Console.WriteLine($"Gender Split:                    {femaleRunners} female | {maleRunners} male | {unclassifiedRunners} unclassified\n");
 
-            var upcomingMilestones = milestoneService.GetUpcomingMilestones(records, effectiveDate);
+            var upcomingMilestones = milestoneService.GetUpcomingMilestones(records, ParkrunScraperService.GetCacheClubId(clubInput), effectiveClubName, effectiveDate);
             Console.WriteLine($"Upcoming Milestones Watch:       {upcomingMilestones.Count} members within 5 runs/credits of a milestone\n");
 
             string destinationPdf;

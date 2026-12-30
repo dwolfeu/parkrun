@@ -18,6 +18,8 @@ public class ParkrunRecord
     public int TotalRuns { get; set; }
     public int TotalVols { get; set; }
     public string AgeGroup { get; set; } = string.Empty;
+    /// <summary>'M', 'F', or '\0' when unknown (not specified, or the event page couldn't be fetched).</summary>
+    public char Gender { get; set; }
     public string Achievement { get; set; } = string.Empty;
     public string Milestone { get; set; } = string.Empty;
     public string MilestoneBadgeBg { get; set; } = string.Empty;

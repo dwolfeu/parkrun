@@ -35,8 +35,8 @@ public class ParkrunPdfGenerator
         string clubName = !string.IsNullOrEmpty(meta.ClubName) ? meta.ClubName : "Parkrun Club";
         string eventDate = !string.IsNullOrEmpty(meta.EventDate) ? meta.EventDate : DateTime.UtcNow.ToString("yyyy-MM-dd");
         int totalRunners = records.Count;
-        int femaleRunners = records.Count(r => ClassifyGender(r.AgeGroup) == 'F');
-        int maleRunners = records.Count(r => ClassifyGender(r.AgeGroup) == 'M');
+        int femaleRunners = records.Count(r => r.Gender == 'F');
+        int maleRunners = records.Count(r => r.Gender == 'M');
         int unclassifiedRunners = totalRunners - femaleRunners - maleRunners;
         int totalEvents = records.Select(r => r.EventName).Distinct().Count();
         int totalVolunteers = volunteerProfiles?.Count ?? 0;
@@ -205,7 +205,8 @@ public class ParkrunPdfGenerator
 
                                                     if (!string.IsNullOrEmpty(m.Achievement))
                                                     {
-                                                        detailText.Span(" • ").FontSize(8f).FontColor(Colors.Grey.Medium);
+                                                        // No event for volunteer credits earned at an unknown one
+                                                        if (cleanEvent.Length > 0) detailText.Span(" • ").FontSize(8f).FontColor(Colors.Grey.Medium);
                                                         detailText.Span($" {m.Achievement} ").FontSize(7.5f).Bold().FontColor(Colors.Green.Darken4).BackgroundColor(Colors.Green.Lighten4);
                                                     }
                                                 });
@@ -443,16 +444,18 @@ public class ParkrunPdfGenerator
                                     var vp = volunteerProfiles[vi];
                                     string rowBg = (vi % 2 == 0) ? Colors.White : Colors.Grey.Lighten5;
 
+                                    // ShowEntire on the cells that can wrap moves the whole row to the next page
+                                    // instead of splitting it.
                                     // Name (15pt name, clickable link, no ID)
                                     string profileUrl = $"https://www.parkrun.org.uk/parkrunner/{vp.ParkrunnerId}/";
-                                    vTable.Cell().Background(rowBg).PaddingVertical(1.2f).PaddingHorizontal(3).Hyperlink(profileUrl).Text(vp.ParkrunnerName).FontSize(15f).SemiBold().FontColor(Colors.Purple.Darken4);
+                                    vTable.Cell().ShowEntire().Background(rowBg).PaddingVertical(1.2f).PaddingHorizontal(3).Hyperlink(profileUrl).Text(vp.ParkrunnerName).FontSize(15f).SemiBold().FontColor(Colors.Purple.Darken4);
 
                                     // Event Name (13pt)
                                     string cleanEvent = vp.EventName.Replace(" parkrun", "", StringComparison.OrdinalIgnoreCase).Trim();
-                                    vTable.Cell().Background(rowBg).PaddingVertical(1.2f).PaddingHorizontal(3).Text(cleanEvent).FontSize(13f).FontColor(Colors.Grey.Darken3);
+                                    vTable.Cell().ShowEntire().Background(rowBg).PaddingVertical(1.2f).PaddingHorizontal(3).Text(cleanEvent).FontSize(13f).FontColor(Colors.Grey.Darken3);
 
                                     // Role(s) This Week (13pt semi-bold)
-                                    vTable.Cell().Background(rowBg).PaddingVertical(1.2f).PaddingHorizontal(3).Text(vp.RoleThisWeek).FontSize(13f).SemiBold().FontColor(Colors.Purple.Darken3);
+                                    vTable.Cell().ShowEntire().Background(rowBg).PaddingVertical(1.2f).PaddingHorizontal(3).Text(vp.RoleThisWeek).FontSize(13f).SemiBold().FontColor(Colors.Purple.Darken3);
 
                                     // Milestone Badge
                                     var msCell = vTable.Cell().Background(rowBg).PaddingVertical(1.2f).PaddingHorizontal(2).AlignCenter();
@@ -550,7 +553,8 @@ public class ParkrunPdfGenerator
                         var upcomingRuns = upcomingMilestones.Where(u => u.MilestoneType == "Run").ToList();
                         var upcomingVols = upcomingMilestones.Where(u => u.MilestoneType == "Volunteer").ToList();
 
-                        col.Item().ShowEntire().PaddingTop(8).Column(upCol =>
+                        // Not ShowEntire: with a full member list this can be longer than a page.
+                        col.Item().EnsureSpace(120).PaddingTop(8).Column(upCol =>
                         {
                             upCol.Item().Row(ur =>
                             {
@@ -714,38 +718,5 @@ public class ParkrunPdfGenerator
         doc.GeneratePdf(fullPath);
 
         Console.WriteLine($"[Success] Successfully generated PDF report ({records.Count:N0} records) at: {fullPath}");
-    }
-
-    /// <summary>
-    /// Derives a runner's gender from their parkrun age-group code. parkrun doesn't expose gender
-    /// directly, but the age group encodes it: a single gender letter sits just before the age digits
-    /// (e.g. "SM30-34", "VW45-49", "JM10"), or leads a wheelchair code ("MWC"/"WWC").
-    /// English M=male / W=female, plus localised female codes (Dutch V=Vrouw, Polish K=Kobieta).
-    /// Returns 'M', 'F', or '\0' when the gender can't be determined (blank, header rows, unknown locales).
-    /// </summary>
-    public static char ClassifyGender(string? ageGroup)
-    {
-        if (string.IsNullOrWhiteSpace(ageGroup)) return '\0';
-
-        string ag = ageGroup.Trim().ToUpperInvariant();
-
-        // Gender letter = char immediately before the first digit; fall back to the first letter
-        // for digitless wheelchair codes (MWC, WWC).
-        int digitIndex = -1;
-        for (int i = 0; i < ag.Length; i++)
-        {
-            if (char.IsDigit(ag[i])) { digitIndex = i; break; }
-        }
-
-        char genderChar = digitIndex > 0 ? ag[digitIndex - 1] : ag[0];
-
-        return genderChar switch
-        {
-            'M' => 'M',                 // English/German/Dutch/Polish male
-            'W' => 'F',                 // English/German female (Woman/weiblich)
-            'V' => 'F',                 // Dutch female (Vrouw)
-            'K' => 'F',                 // Polish female (Kobieta)
-            _ => '\0'                   // headers, blanks, unmapped locales
-        };
     }
 }
