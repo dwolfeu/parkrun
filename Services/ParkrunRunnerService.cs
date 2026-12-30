@@ -37,7 +37,7 @@ public class ParkrunRunnerService
     }
 
     /// <summary>Accepts "12661710", "A12661710" or a profile URL. Returns null for anything else.</summary>
-    // 12661710 is the author's own parkrun ID, used as the example on purpose.
+    // 12661710 is the author's own parkrun ID, which is used as the example.
     public static string? ParseRunnerId(string input)
     {
         input = input.Trim();

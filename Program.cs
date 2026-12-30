@@ -149,7 +149,7 @@ class Program
             if (runnerId == null)
             {
                 // 12661710 is the author's own parkrun ID, used as the example on purpose:
-                // any made-up number would belong to some other real runner.
+                // any made-up number could belong to some other real runner.
                 return UsageError($"'{userInput}' is not a parkrun ID. Use e.g. --user 12661710, --user A12661710 or a profile URL.");
             }
         }
